@@ -1,96 +1,92 @@
 # T3 用量栏
 
-给 Mac 上的 T3 Code 加一块中文菜单栏面板。点一下柱状图图标，就能看订阅额度、重置倒计时、Token 用量和缓存命中率。
+在 Mac 菜单栏看 Codex 和 Antigravity（反重力）还剩多少额度、多久重置。点开五柱图标，还能看两个提供方的 Token 用量、缓存命中率和实际用过的模型。
 
-## 最简单的安装方式
+**[下载 v1.9.3 通用安装包](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.9.3/T3-Usage-Bar-v1.9.3-macOS-universal.zip)**　·　[所有版本](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases)　·　[MIT 许可证](LICENSE)
 
-1. 打开 [发布页](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/latest)，下载 **`T3-Usage-Bar-v1.7-macOS-universal.zip`**。
-2. 解压，将 **`T3 Usage Bar.app`** 拖到「应用程序」，双击打开。
-3. 点菜单栏里的柱状图图标。首次使用前，在这台 Mac 上运行一次 T3 Code，完成相应提供方登录。
+## 安装和升级
 
-预编译版无需 Xcode、Python 或浏览器扩展。发布页可直接访问和下载，无需登录 GitHub。
+1. 在同一台 Mac 上打开 T3 Code，登录要使用的提供方。完成一次对话后，T3 会开始记录用量。
+2. 下载上面的 ZIP，解压后将 `T3 Usage Bar.app` 拖入「应用程序」。升级时，先从旧版面板右下角点「退出」，再替换旧版。
+3. 双击打开应用。点击屏幕上方的五柱图标即可查看面板。要随登录启动，可在「系统设置 → 通用 → 登录项」里添加应用。
 
-下载的 App 使用临时签名，未经过 Apple 公证。macOS 可能在首次打开时拦截。请先确认包来自本仓库的发布页，可用随附的 SHA-256 文件校验。系统的首次打开流程见 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。
+使用 T3 原生额度时，只需安装这个 App。它会读取本机已有的 T3 数据，无需另填 API 密钥、运行脚本或安装浏览器扩展。
+
+<details>
+<summary>首次打开遇到系统提示，或想校验下载包</summary>
+
+发布包使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对来源与校验值，再参照 [Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)操作。
+
+下载 [SHA-256 校验文件](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.9.3/T3-Usage-Bar-v1.9.3-macOS-universal.zip.sha256)，和 ZIP 放在同一目录。在终端进入该目录后运行下面的命令，结果为 `OK` 表示文件与发布包一致。
 
 ```bash
-shasum -a 256 -c T3-Usage-Bar-v1.7-macOS-universal.zip.sha256
+shasum -a 256 -c T3-Usage-Bar-v1.9.3-macOS-universal.zip.sha256
 ```
 
-要随登录启动，可在 macOS「系统设置 → 通用 → 登录项」加入 `T3 Usage Bar.app`。
+</details>
 
 ## 界面截图
 
-![T3 用量栏截图，显示 GPT 和反重力的套餐、额度进度条、重置倒计时及模型用量](docs/images/t3-usage-bar.png)
+| 今日 · 按小时 | 近 30 天 · 按天 |
+| :---: | :---: |
+| [![今日面板，按小时显示用量，明细含 GPT-6.3 Astra](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.9.3/today.png)](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.9.3/today.png) | [![近 30 天面板，按天显示用量并列出用过的模型](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.9.3/month.png)](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.9.3/month.png) |
 
-上图为实际运行截图，数字随账号、用量和同步时间变化。
+点击图片可查看原图。两张图使用同一台 Mac 的本机记录，时段不同，模型列表也会变化。
+
+## 怎么读面板
+
+**五柱图标**从左到右对应额度面板从上到下的顺序。柱子越高，剩余额度越多。将鼠标停在图标上可看精确百分比。本机同时收到两组订阅数据时，常见顺序为 Codex 周额度、Gemini 5 小时、Gemini 周额度、Claude/GPT 共享 5 小时、Claude/GPT 共享周额度。实际窗口由 T3 回报。
+
+**订阅额度**显示剩余比例和分钟级倒计时。上方时间是该提供方最近一次额度读数的时间。到达重置时间后，面板等候新读数。提供方未给出重置时间时会直接标注。
+
+**用量与缓存**按本机时区和回合完成时间统计。「今日」从本地零点起按小时显示，近 7 天和近 30 天都包含今天，按自然日显示。鼠标停在柱子上可查看具体用量。
+
+- 总 Token 等于输入加输出。缓存输入已经计入输入。
+- 缓存命中率等于缓存输入之和除以有缓存统计的输入之和。缺少数据时会显示短横线。
+- 额度和 Token 用量各有自己的统计周期。切换日期会改变用量图和模型明细，订阅额度始终展示最新读数。
+
+**模型明细**按提供方分组，最近用过的排在前面。新模型完成回合并写入完整用量后，下一次刷新就会出现。同一模型的反重力思考档位在能确认基础模型时合并统计。旧版记录缺少实际执行模型时，使用该回合选定的模型。
 
 ## 适配范围
 
-| 项目 | 当前适配 |
+| 项目 | 说明 |
 | --- | --- |
-| Mac | 安装包包含 Apple 芯片（arm64）和 Intel（x86_64）两个版本，最低部署目标为 macOS 13 |
-| 实机验证 | Apple 芯片 Mac、macOS 26.6.2、T3 Code 0.1.13。Intel 切片通过交叉编译、签名和 Rosetta 用量读取验证 |
-| T3 数据 | 读取本机默认 `~/.t3` 数据目录。其他 T3 版本或自定义目录需要另行确认 |
-| Codex | 已登录 ChatGPT 的 Codex 提供方。额度、重置时间和套餐名以 T3 的回报为准 |
-| 反重力 | Token 用量来自 T3 本机记录。订阅额度需有可用的额度源。下文提供可选的本机助手 |
-| Google One 档位 | 需要 Chrome 中已登录与反重力相同的 Google 账号，并安装可选扩展 |
+| 系统和芯片 | macOS 13 及以上，通用安装包支持 Apple 芯片和 Intel 两种架构 |
+| 验证环境 | Apple 芯片 Mac，macOS 26.6.2，T3 Code 0.1.16。Intel 架构通过 Rosetta 验证了用量读取 |
+| 数据范围 | 本机默认的 `~/.t3` 目录，当前支持 Codex 与 Antigravity。其他 T3 版本能否使用取决于缓存和数据库格式 |
+| 订阅信息 | 优先使用 T3 原生额度缓存。套餐名和可用额度窗口以 T3 实际返回的字段为准 |
+| 更新频率 | 打开面板时刷新，运行期间每分钟重读一次。右上角刷新按钮可以立即重读 |
 
-## 面板里能看到什么
+## 常见问题
 
-- **订阅额度**显示最近一次回报的剩余比例、进度条和精确到分钟的重置倒计时。额度源没有回报重置时间时，当行会明确提示。
-- **用量与缓存**可按今日、近 7 天、近 30 天查看。汇总取自 T3 已完成回合的本机记录，按提供方列出输入、缓存输入、输出和缓存命中率。
-- **模型明细**列出 GPT‑6.2 Astra、GPT‑6.2 Sol、Gemini 4 Neon、Gemini 4 Carbon 和 Claude Opus 5.5。提供方总用量也包含该提供方下其他已记录的模型。
-- 面板运行时每分钟读一次额度和用量。T3 尚未更新 Codex 额度时，Codex 栏会显示上次收到额度的时间。
+**为什么今天的数字和 T3 的「过去 24 小时」不一样？**
 
-## 可选配置反重力额度
+菜单栏按本地自然日统计，T3 的「过去 24 小时」还可能包含昨天的记录。菜单栏只汇总有完整用量的已完成回合，正在执行以及用量缺失的回合会暂时缺席。
 
-如果 T3 已配置 `http://127.0.0.1:<端口>/antigravity` 形式的本机 HTTP 额度源，面板会自动读取该地址，可以直接跳过此节。
+**有用量，为什么订阅额度或套餐名为空？**
 
-需要从头配置时，先下载或克隆本仓库源码。助手适配本机 T3 的**默认 Antigravity 提供方实例**，使用 T3 托管的官方反重力 CLI 和个人 Google 账号登录。本机实测使用 **反重力 CLI 1.5.18**，自定义 CLI 路径和 API Key 模式需另行适配。
+先在 T3 Code 的「用量 → 限制」确认对应账号是否有额度数据，再点面板刷新。T3 原生缓存有时只提供额度和重置时间，Google One 的 5× 或 20× 档位需要来源明确提供。
 
-1. 在 T3「设置 → 提供方 → Antigravity」的环境变量里加入 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`。如果登录是在没有这个设置时完成的，使用同一个 Google 账号在 T3 内重新登录一次，让托管 CLI 生成对应的登录文件。
-2. 终端进入本仓库目录，使用 Python 3.9 或更新版本安装本机助手。macOS 自带的 `/usr/bin/python3` 如提示缺少命令行工具，可先按 [Apple 官方说明](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)安装。使用已安装的其他 Python 3.9 以上版本也可以。
+**以前装过反重力额度助手，还需要重新装吗？**
 
-   ```bash
-   python3 scripts/setup-google.py
-   ```
+T3 已能显示原生订阅额度时，直接使用原生数据即可。旧版用户已启用的本机 HTTP 额度来源仍可作为后备。仅在原生反重力额度缺失时，应用才会尝试读取 T3 已配置的 `http://127.0.0.1:<端口>/antigravity`。
 
-3. 在 T3「设置 → 提供方 → 用量提供方 → 添加 HTTP 来源」添加 `http://127.0.0.1:59417/antigravity`，启用该来源。菜单栏读取 T3 启用的本机地址。菜单栏和 T3 共用这份额度数据。[T3 额度来源说明](https://github.com/pingdotgg/t3code/blob/v0.1.13/docs/user/usage.md#connect-an-http-quota-source)
+## 本机数据与卸载
 
-助手随当前 macOS 用户登录启动。它借助官方 CLI 的 `/usage` 读取订阅额度，要求查询回执为零模型回合、零 Token。短时查询失败时，额度栏可能显示上次读取时间。
+应用通过只读连接查询 `~/.t3/userdata/statev2.sqlite`，并从 `~/.t3/caches` 读取提供方的额度和模型目录。使用旧版后备来源时，应用还会查看 T3 的本机额度源配置。日常查看用量无需向模型发送请求。
 
-### 可选配置 Google One 套餐档位
-
-Google 额度源用于刷新剩余百分比和重置时间。要让 **Ultra 5× 或 20×** 这类套餐名也自动变更，在本仓库目录运行下面的命令。
-
-```bash
-python3 scripts/setup-google.py --chrome
-```
-
-在已登录对应 Google 账号的 Chrome 配置里打开 `chrome://extensions`，启用「开发者模式」，点「加载未打包的扩展程序」，选择终端打印的 **`Google One Sync`** 目录。打开成功后，扩展会启动一次核对，并在 Chrome 运行期间每 6 小时读取 Google One 当前方案。可点一下扩展图标手动触发核对。
-
-这是一份本地扩展，须保持 Chrome 的开发者模式开启。读取进程只把套餐名和用于匹配账号的散列值送到本机助手。Chrome 进程退出后，面板显示该账号上次核对的套餐，下一次启动 Chrome 会再核对。
-
-## 数据与配置放在哪里
-
-- 主 App 通过只读连接查询本机 T3 数据。Codex 登录和套餐由 T3 管理。
-- 可选助手监听 `127.0.0.1`，调用同一 Mac 上 T3 托管的反重力 CLI。Google One 扩展的本机同步密钥在安装时生成，账号核对记录保存在当前用户的 `~/Library/Application Support/T3 Usage Bar/Antigravity`。
-- 需要卸载时，先在菜单中退出 App，再将 App 从「应用程序」移到废纸篓。装过可选组件时，可在 Chrome 扩展页停用扩展，并用下面的命令停用本机额度助手。
-
-  ```bash
-  launchctl bootout "gui/$(id -u)/local.t3-usage-bar.antigravity-quota"
-  ```
+卸载时，在菜单栏面板点「退出」，然后把应用移到废纸篓。曾手动加入登录项的用户可同时移除对应登录项。
 
 ## 从源码构建
 
-安装 Apple 命令行工具或 Xcode，然后在仓库目录运行下面的命令。
+安装 Xcode 或 [Apple 命令行工具](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)，在仓库根目录运行下面的命令。
 
 ```bash
 ./scripts/build.sh
 ```
 
-`dist` 中会生成 `.app`、通用 ZIP 和 SHA-256 校验文件。
+构建脚本会在 `dist` 目录生成应用、通用 ZIP 和 SHA-256 校验文件。如果已有同名产物，可指定新的输出目录，例如 `./scripts/build.sh dist/rebuild`。
 
 ## 许可证
 
-源码和发布包采用 [MIT 许可证](LICENSE)。可以使用、修改和再分发，保留版权声明与许可文本即可。
+采用 [MIT 许可证](LICENSE)。再分发时请保留版权和许可声明。

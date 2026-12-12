@@ -23,12 +23,6 @@ enum Provider: String, CaseIterable, Identifiable {
     var id: Self { self }
     var name: String { self == .codex ? "GPT · Codex" : "Google · Antigravity" }
     var accent: Color { self == .codex ? .teal : .indigo }
-    var featuredModels: [String] {
-        switch self {
-        case .codex: ["gpt-6.2-astra", "gpt-6.2-sol"]
-        case .antigravity: ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"]
-        }
-    }
 }
 
 struct Tokens {
@@ -55,27 +49,30 @@ struct Tokens {
 
 struct UsageRow {
     let day: String
+    let hour: Int
     let provider: Provider
     let model: String
+    let selectedModel: String?
+    let lastUsed: String
     let tokens: Tokens
+
+    func baseModel(in catalog: [String: String]) -> String {
+        guard provider == .antigravity, catalog[model] == nil,
+              let separator = model.lastIndex(of: "-") else { return model }
+        let level = model[model.index(after: separator)...]
+        guard ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"].contains(level) else {
+            return model
+        }
+        let base = String(model[..<separator])
+        return base == selectedModel || catalog[base] != nil ? base : model
+    }
 }
 
 struct ModelUsage: Identifiable {
     let id: String
-    let title: String?
-    let tokens: Tokens
-
-    var name: String {
-        if let title, !title.isEmpty { return title }
-        return switch id {
-        case "gpt-6.2-astra": "GPT-6.2-Astra"
-        case "gpt-6.2-sol": "GPT-6.2-Sol"
-        case "gemini-4-neon": "Gemini 4 Neon"
-        case "gemini-4-carbon": "Gemini 4 Carbon"
-        case "claude-opus-5-5": "Claude Opus 5.5"
-        default: id
-        }
-    }
+    let name: String
+    var lastUsed: String
+    var tokens: Tokens
 }
 
 struct Quota: Decodable, Identifiable {
@@ -85,6 +82,11 @@ struct Quota: Decodable, Identifiable {
     let usedPercent: Double?
     let resetsAt: String?
     let approximateReset: Bool?
+
+    func remaining(at date: Date) -> Double? {
+        guard let usedPercent, parsedDate(resetsAt).map({ $0 > date }) ?? true else { return nil }
+        return max(0, min(1, 1 - usedPercent / 100))
+    }
 
     var title: String {
         switch id {
@@ -142,33 +144,40 @@ struct Report {
     let readAt: Date
     let rows: [UsageRow]
     let catalogs: [Provider: ProviderCache]
-    let desktopQuota: QuotaSnapshot?
     let days: [String]
 
     func quota(for provider: Provider) -> QuotaSnapshot? {
-        if let cached = catalogs[provider]?.usageLimits, !cached.windows.isEmpty { return cached }
-        return provider == .antigravity ? desktopQuota : nil
+        guard let quota = catalogs[provider]?.usageLimits, !quota.windows.isEmpty else { return nil }
+        return quota
     }
 
-    func summary(_ period: Period, provider: Provider) -> (tokens: Tokens, models: [ModelUsage], daily: [Int64]) {
+    func summary(_ period: Period, provider: Provider) -> (tokens: Tokens, models: [ModelUsage], trend: [Int64]) {
         let selectedDays = Array(days.suffix(period.days))
-        let selected = Set(selectedDays)
+        let dayOffsets = Dictionary(uniqueKeysWithValues: selectedDays.enumerated().map { ($0.element, $0.offset) })
+        let isHourly = period == .today
         var totals = Tokens()
-        var byModel: [String: Tokens] = [:]
-        var byDay: [String: Int64] = [:]
+        var byModel: [String: ModelUsage] = [:]
+        var trend = Array(repeating: Int64.zero, count: isHourly ? 24 : selectedDays.count)
         var titles: [String: String] = [:]
         for model in catalogs[provider]?.models ?? [] where !model.slug.isEmpty {
-            titles[model.slug] = model.name ?? model.slug
+            titles[model.slug] = model.name?.isEmpty == false ? model.name : model.slug
         }
-        for row in rows where row.provider == provider && selected.contains(row.day) {
+        for row in rows where row.provider == provider {
+            guard let day = dayOffsets[row.day] else { continue }
             totals.add(row.tokens)
-            byModel[row.model, default: Tokens()].add(row.tokens)
-            byDay[row.day, default: 0] += row.tokens.total
+            let id = row.baseModel(in: titles)
+            let name = titles[id] ?? (id.isEmpty ? "未记录模型" : id)
+            var entry = byModel[id] ?? ModelUsage(id: id, name: name, lastUsed: row.lastUsed, tokens: Tokens())
+            entry.lastUsed = max(entry.lastUsed, row.lastUsed)
+            entry.tokens.add(row.tokens)
+            byModel[id] = entry
+            trend[isHourly ? row.hour : day] += row.tokens.total
         }
-        let models = provider.featuredModels.map { model in
-            ModelUsage(id: model, title: titles[model], tokens: byModel[model, default: Tokens()])
+        let models = byModel.values.sorted {
+            if $0.lastUsed != $1.lastUsed { return $0.lastUsed > $1.lastUsed }
+            return $0.id < $1.id
         }
-        return (totals, models, selectedDays.map { byDay[$0, default: 0] })
+        return (totals, models, trend)
     }
 
     static func read(home: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> Report {
@@ -194,10 +203,7 @@ struct Report {
                 catalogs[provider] = try? JSONDecoder().decode(ProviderCache.self, from: data)
             }
         }
-        let quotaFile = home.appendingPathComponent("Library/Application Support/T3 Usage Bar/antigravity-quota.json")
-        let desktopQuota = (try? Data(contentsOf: quotaFile))
-            .flatMap { try? JSONDecoder().decode(QuotaSnapshot.self, from: $0) }
-        return Report(readAt: now, rows: rows, catalogs: catalogs, desktopQuota: desktopQuota, days: days)
+        return Report(readAt: now, rows: rows, catalogs: catalogs, days: days)
     }
 
     private static func readRows(db: URL, since: String) throws -> [UsageRow] {
@@ -210,11 +216,14 @@ struct Report {
         // The run's selected model is the fallback for Antigravity turns without a reported model.
         let sql = """
             WITH portions AS (
-                SELECT date(turn.completed_at, 'localtime') AS day,
+                SELECT turn.completed_at AS completed,
+                       date(turn.completed_at, 'localtime') AS day,
+                       CAST(strftime('%H', turn.completed_at, 'localtime') AS INTEGER) AS hour,
                        coalesce(provider.driver, provider.provider) AS driver,
-                       coalesce(json_extract(turn.payload_json, '$.model'),
+                       json_extract(run.payload_json, '$.modelSelection.model') AS selectedModel,
+                       coalesce(nullif(json_extract(turn.payload_json, '$.model'), ''),
                                 CASE WHEN json_array_length(turn.payload_json, '$.turnTokenUsage.models') = 1
-                                     THEN json_extract(turn.payload_json, '$.turnTokenUsage.models[0]') END,
+                                     THEN nullif(json_extract(turn.payload_json, '$.turnTokenUsage.models[0]'), '') END,
                                 json_extract(run.payload_json, '$.modelSelection.model'), '') AS model,
                        json_extract(turn.payload_json, '$.turnTokenUsage.inputTokens') AS input,
                        json_extract(turn.payload_json, '$.turnTokenUsage.cachedInputTokens') AS cached,
@@ -230,11 +239,12 @@ struct Report {
                   AND turn.completed_at >= ?
                   AND json_extract(turn.payload_json, '$.turnTokenUsage.usageStatus') = 'complete'
             )
-            SELECT day, driver, model, sum(input), sum(min(input, max(0, cached))), sum(output),
-                   sum(CASE WHEN cached IS NOT NULL THEN input ELSE 0 END), count(*)
+            SELECT day, driver, model, hour, sum(input), sum(min(input, max(0, cached))), sum(output),
+                   sum(CASE WHEN cached IS NOT NULL THEN input ELSE 0 END), count(*),
+                   selectedModel, max(completed)
             FROM portions
-            WHERE day IS NOT NULL AND input >= 0 AND output >= 0
-            GROUP BY day, driver, model
+            WHERE day IS NOT NULL AND hour BETWEEN 0 AND 23 AND input >= 0 AND output >= 0
+            GROUP BY day, driver, model, hour, selectedModel
             """
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
@@ -251,15 +261,19 @@ struct Report {
             if let day = sqlite3_column_text(statement, 0),
                let driver = sqlite3_column_text(statement, 1),
                let provider = Provider(rawValue: String(cString: driver)),
-               let model = sqlite3_column_text(statement, 2) {
+               let model = sqlite3_column_text(statement, 2),
+               let lastUsed = sqlite3_column_text(statement, 10) {
                 rows.append(UsageRow(
-                    day: String(cString: day), provider: provider, model: String(cString: model),
+                    day: String(cString: day), hour: Int(sqlite3_column_int(statement, 3)),
+                    provider: provider, model: String(cString: model),
+                    selectedModel: sqlite3_column_text(statement, 9).map { String(cString: $0) },
+                    lastUsed: String(cString: lastUsed),
                     tokens: Tokens(
-                        input: sqlite3_column_int64(statement, 3),
-                        cached: sqlite3_column_int64(statement, 4),
-                        output: sqlite3_column_int64(statement, 5),
-                        measuredInput: sqlite3_column_int64(statement, 6),
-                        turns: sqlite3_column_int64(statement, 7)
+                        input: sqlite3_column_int64(statement, 4),
+                        cached: sqlite3_column_int64(statement, 5),
+                        output: sqlite3_column_int64(statement, 6),
+                        measuredInput: sqlite3_column_int64(statement, 7),
+                        turns: sqlite3_column_int64(statement, 8)
                     )
                 ))
             }

@@ -10,15 +10,28 @@ final class UsageState: ObservableObject {
     @Published private(set) var antigravityQuota: QuotaSnapshot?
     @Published private(set) var quotaError = false
     private var refreshingQuota = false
+    var onQuotaUpdate: (() -> Void)?
+
+    func quotaSnapshot(for provider: Provider) -> QuotaSnapshot? {
+        if let native = report?.quota(for: provider) { return native }
+        return provider == .antigravity && !quotaError ? antigravityQuota : nil
+    }
 
     func refresh() {
-        refreshAntigravityQuota()
         guard !refreshing else { return }
         refreshing = true
         Task {
             do {
-                report = try await Task.detached(priority: .utility) { try Report.read() }.value
+                let updatedReport = try await Task.detached(priority: .utility) { try Report.read() }.value
+                report = updatedReport
                 error = nil
+                if updatedReport.quota(for: .antigravity) == nil {
+                    refreshAntigravityQuota()
+                } else {
+                    antigravityQuota = nil
+                    quotaError = false
+                }
+                onQuotaUpdate?()
             } catch {
                 self.error = error.localizedDescription
             }
@@ -38,12 +51,14 @@ final class UsageState: ObservableObject {
                 quotaError = true
             }
             refreshingQuota = false
+            onQuotaUpdate?()
         }
     }
 }
 
 struct UsagePanel: View {
     @ObservedObject var state: UsageState
+    let onHeightChange: (CGFloat) -> Void
     private let cardBackground = Color(nsColor: .controlBackgroundColor)
     private let border = Color(nsColor: .separatorColor)
 
@@ -76,11 +91,8 @@ struct UsagePanel: View {
                     }
                 }
                 .padding(10)
-                Spacer(minLength: 0)
             } else {
-                Spacer()
-                if state.refreshing { ProgressView().controlSize(.small) }
-                Spacer()
+                if state.refreshing { ProgressView().controlSize(.small).padding() }
             }
             if let error = state.error {
                 Text(error).font(.caption).foregroundStyle(.orange)
@@ -100,7 +112,15 @@ struct UsagePanel: View {
             .padding(.horizontal, 15)
             .padding(.vertical, 9)
         }
-        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+        .frame(minWidth: 360, maxWidth: .infinity)
+        .fixedSize(horizontal: false, vertical: true)
+        .background {
+            GeometryReader { size in
+                Color.clear
+                    .onAppear { onHeightChange(size.size.height) }
+                    .onChange(of: size.size.height) { onHeightChange($0) }
+            }
+        }
         .background(Color(nsColor: .windowBackgroundColor))
         .clipShape(RoundedRectangle(cornerRadius: 13))
         .overlay { RoundedRectangle(cornerRadius: 13).strokeBorder(border.opacity(0.55)).allowsHitTesting(false) }
@@ -144,11 +164,10 @@ struct UsagePanel: View {
     }
 
     private func quota(_ provider: Provider, report: Report, now: Date) -> some View {
-        let failed = provider == .antigravity && state.quotaError
-        let live = provider == .antigravity ? state.antigravityQuota : nil
-        let snapshot = failed ? nil : live ?? report.quota(for: provider)
+        let snapshot = state.quotaSnapshot(for: provider)
+        let failed = provider == .antigravity && state.quotaError && snapshot == nil
         let windows = snapshot?.windows ?? []
-        let source = snapshot?.source ?? (provider == .codex && !windows.isEmpty ? "自动同步" : nil)
+        let source = snapshot?.source ?? (windows.isEmpty ? nil : "自动同步")
         let plan = provider == .codex ? report.catalogs[provider]?.chatGPTPlan : snapshot?.plan
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -174,7 +193,7 @@ struct UsagePanel: View {
                 ForEach(windows) { window in
                     let reset = parsedDate(window.resetsAt)
                     let pending = reset.map { $0 <= now } ?? false
-                    let remaining = pending ? nil : window.usedPercent.map { max(0, min(1, 1 - $0 / 100)) }
+                    let remaining = window.remaining(at: now)
                     HStack(spacing: 6) {
                         Text(window.title).lineLimit(1)
                             .frame(width: 124, alignment: .leading)
@@ -247,9 +266,7 @@ struct UsagePanel: View {
             }
             Text(total.hitRate.map { "缓存命中 " + percentText($0) } ?? "缓存命中 —")
                 .font(.caption.weight(.medium)).foregroundStyle(provider.accent)
-            if state.period != .today && total.turns > 0 {
-                trend(summary.daily, accent: provider.accent)
-            }
+            trend(summary.trend, days: report.days, accent: provider.accent)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -262,42 +279,77 @@ struct UsagePanel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func trend(_ counts: [Int64], accent: Color) -> some View {
+    private func trend(_ counts: [Int64], days: [String], accent: Color) -> some View {
+        let isHourly = state.period == .today
+        let selectedDays = Array(days.suffix(state.period.days))
         let maxCount = Double(max(counts.max() ?? 0, 1))
-        return HStack(alignment: .bottom, spacing: 3) {
-            ForEach(Array(counts.enumerated()), id: \.offset) { _, count in
-                RoundedRectangle(cornerRadius: 2).fill(count == 0 ? Color.secondary.opacity(0.17) : accent.opacity(0.65))
-                    .frame(height: max(2, 22 * Double(count) / maxCount))
-                    .frame(maxWidth: .infinity)
+
+        return VStack(spacing: 2) {
+            HStack(spacing: 3) {
+                ForEach(Array(counts.enumerated()), id: \.offset) { index, count in
+                    let bucket = isHourly ? String(format: "%02d:00", index) : selectedDays[index]
+                    RoundedRectangle(cornerRadius: 2)
+                        .fill(count == 0 ? Color.secondary.opacity(0.17) : accent.opacity(0.65))
+                        .frame(height: max(2, 18 * Double(count) / maxCount))
+                        .frame(maxWidth: .infinity, maxHeight: 18, alignment: .bottom)
+                        .help("\(bucket) · \(count.formatted()) Tokens")
+                        .accessibilityLabel("\(bucket)，\(count.formatted()) Tokens")
+                }
             }
+            .frame(height: 18)
+
+            HStack {
+                if isHourly {
+                    Text("00时")
+                    Spacer()
+                    Text("12时")
+                    Spacer()
+                    Text("23时")
+                } else {
+                    Text(selectedDays.first.map { String($0.dropFirst(5)) } ?? "")
+                    Spacer()
+                    Text(selectedDays.last.map { String($0.dropFirst(5)) } ?? "")
+                }
+            }
+            .font(.system(size: 9).monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .frame(height: 11)
+            .accessibilityHidden(true)
         }
-        .frame(height: 22, alignment: .bottom)
-        .accessibilityLabel("每日 Token 用量，从左到右按日期")
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(isHourly ? "每小时 Token 用量" : "每日 Token 用量")
     }
 
     private func models(_ report: Report) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("模型")
-                Spacer()
-                Text("Tokens").frame(width: 70, alignment: .trailing)
-                Text("缓存命中").frame(width: 64, alignment: .trailing)
-            }
-            .font(.caption2).foregroundStyle(.secondary)
-            ForEach(Provider.allCases) { provider in
-                if provider != .codex { Divider() }
-                ForEach(report.summary(state.period, provider: provider).models) { model in
-                    HStack(spacing: 6) {
-                        Circle().fill(provider.accent).frame(width: 5, height: 5).accessibilityHidden(true)
-                        Text(model.name).lineLimit(1).help(model.name)
-                        Spacer(minLength: 0)
-                        Text(model.tokens.turns > 0 ? compact(model.tokens.total) : "未使用")
-                            .foregroundStyle(model.tokens.turns > 0 ? Color.primary : Color.secondary)
-                            .frame(width: 70, alignment: .trailing)
-                        Text(model.tokens.hitRate.map(percentText) ?? "—")
-                            .foregroundStyle(.secondary).frame(width: 64, alignment: .trailing)
+        let groups = Provider.allCases.map { provider in
+            (provider: provider, models: report.summary(state.period, provider: provider).models)
+        }.filter { !$0.models.isEmpty }
+        return VStack(alignment: .leading, spacing: 4) {
+            if groups.isEmpty {
+                Text("此时段暂无已完成的用量记录").font(.caption).foregroundStyle(.secondary)
+            } else {
+                HStack {
+                    Text("模型")
+                    Spacer()
+                    Text("Tokens").frame(width: 70, alignment: .trailing)
+                    Text("缓存命中").frame(width: 64, alignment: .trailing)
+                }
+                .font(.caption2).foregroundStyle(.secondary)
+                ForEach(groups, id: \.provider) { group in
+                    if group.provider != groups.first?.provider { Divider() }
+                    ForEach(group.models) { model in
+                        HStack(spacing: 6) {
+                            Circle().fill(group.provider.accent).frame(width: 5, height: 5).accessibilityHidden(true)
+                            Text(model.name).lineLimit(1).help(model.name)
+                            Spacer(minLength: 0)
+                            Text(compact(model.tokens.total))
+                                .frame(width: 70, alignment: .trailing)
+                            Text(model.tokens.hitRate.map(percentText) ?? "—")
+                                .foregroundStyle(.secondary).frame(width: 64, alignment: .trailing)
+                        }
+                        .font(.caption.monospacedDigit())
                     }
-                    .font(.caption.monospacedDigit())
                 }
             }
         }
@@ -327,18 +379,22 @@ final class MenuBarApp: NSObject, NSApplicationDelegate {
     private var timer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: 29)
         self.item = item
-        item.button?.image = NSImage(systemSymbolName: "chart.bar.xaxis", accessibilityDescription: "T3 用量")
         item.button?.imagePosition = .imageOnly
-        item.button?.toolTip = "T3 用量"
+        item.button?.imageScaling = .scaleNone
         item.button?.setAccessibilityLabel("T3 用量")
         item.button?.target = self
         item.button?.action = #selector(togglePanel)
 
+        state.onQuotaUpdate = { [weak self] in self?.updateQuotaIcon() }
+        updateQuotaIcon()
         state.refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.state.refresh() }
+            Task { @MainActor in
+                self?.updateQuotaIcon()
+                self?.state.refresh()
+            }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
             guard let self, let panel = self.panel, panel.isVisible else { return event }
@@ -354,6 +410,31 @@ final class MenuBarApp: NSObject, NSApplicationDelegate {
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             Task { @MainActor in self?.panel?.orderOut(nil) }
         }
+    }
+
+    private func updateQuotaIcon() {
+        guard let button = item?.button else { return }
+        let now = Date()
+        let bars = Provider.allCases.flatMap { provider -> [QuotaIcon.Bar] in
+            let windows = state.quotaSnapshot(for: provider)?.windows ?? []
+            if windows.isEmpty {
+                let titles = provider == .codex
+                    ? ["GPT · 周额度"]
+                    : ["Gemini · 5 小时", "Gemini · 周额度", "Claude / GPT · 5 小时", "Claude / GPT · 周额度"]
+                return titles.map { QuotaIcon.Bar(title: $0, remaining: nil) }
+            }
+            return windows.map { window in
+                let title = provider == .codex ? "GPT · " + window.title : window.title
+                return QuotaIcon.Bar(title: title, remaining: window.remaining(at: now))
+            }
+        }
+        let icon = QuotaIcon(bars: Array(bars.prefix(5)))
+        let screen = button.window?.screen ?? NSScreen.screens.first
+        let topInset = screen.map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 0
+        let menuBarHeight = max(topInset, NSStatusBar.system.thickness)
+        button.image = icon.image(menuBarHeight: menuBarHeight)
+        button.toolTip = icon.tooltip
+        button.setAccessibilityValue(icon.tooltip)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -397,10 +478,20 @@ final class MenuBarApp: NSObject, NSApplicationDelegate {
             panel.hidesOnDeactivate = false
             panel.level = .popUpMenu
             panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-            panel.contentView = NSHostingView(rootView: UsagePanel(state: state))
+            let content = NSHostingView(rootView: UsagePanel(state: state) { [weak panel] height in
+                guard let panel else { return }
+                let top = panel.frame.maxY
+                var frame = panel.frame
+                frame.size.height = ceil(height)
+                frame.origin.y = top - frame.height
+                panel.setFrame(frame, display: true)
+            })
+            content.sizingOptions = []
+            panel.contentView = content
             self.panel = panel
         }
-        panel.setFrame(frame, display: true)
+        let panelHeight = panel.frame.height
+        panel.setFrame(NSRect(x: left, y: top - panelHeight, width: width, height: panelHeight), display: true)
         state.refresh()
         panel.makeKeyAndOrderFront(nil)
     }
