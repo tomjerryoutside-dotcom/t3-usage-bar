@@ -21,6 +21,7 @@ trap 'rm -rf "$build_dir"' EXIT
 app="$build_dir/$app_name"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 644 "$repo/Resources/Info.plist" "$app/Contents/Info.plist"
+install -m 644 "$repo/Resources/ReadOpenAIBill.js" "$app/Contents/Resources/ReadOpenAIBill.js"
 install -m 644 "$repo/LICENSE" "$app/Contents/Resources/LICENSE"
 
 for arch in arm64 x86_64; do

@@ -1,6 +1,26 @@
 import AppKit
 import SwiftUI
 
+extension QuotaSnapshot {
+    static func latest(native: Self?, live: Self?) -> Self? {
+        guard let native else { return live }
+        guard let live, let checked = parsedDate(live.checkedAt),
+              checked > (parsedDate(native.checkedAt) ?? .distantPast) else { return native }
+        return Self(checkedAt: live.checkedAt, windows: live.windows, source: live.source,
+                    plan: live.plan ?? native.plan)
+    }
+
+    func needsProbe(at now: Date) -> Bool {
+        guard let checked = parsedDate(checkedAt), now.timeIntervalSince(checked) < 295 else { return true }
+        return windows.contains { parsedDate($0.resetsAt).map { $0 <= now } ?? false }
+    }
+
+    func imminentReset(at now: Date) -> Date? {
+        windows.compactMap { parsedDate($0.resetsAt) }
+            .filter { $0 > now && $0.timeIntervalSince(now) <= 65 }.min()
+    }
+}
+
 @MainActor
 final class UsageState: ObservableObject {
     @Published var period: Period = .today
@@ -9,15 +29,89 @@ final class UsageState: ObservableObject {
     @Published private(set) var refreshing = false
     @Published private(set) var antigravityQuota: QuotaSnapshot?
     @Published private(set) var quotaError = false
+    @Published private(set) var credits: CodexCredits?
+    @Published private(set) var creditsStale = false
+    @Published private(set) var hasChatGPTWorkspace = CodexCredits.workspace(FileManager.default.homeDirectoryForCurrentUser) != nil
+    @Published private(set) var grant = Grant.load()
+    @Published private(set) var billingConfigured = OpenAIBilling.isConfigured()
+    @Published private(set) var checkingBill = false
+    @Published private(set) var billStatus: String?
+    private var lastBillAttempt = Date.distantPast
+    @Published private(set) var checkingCredits = false
+    private var lastCheck = Date.distantPast
     private var refreshingQuota = false
+    private var lastQuotaAttempt = Date.distantPast
+    private var resetTask: Task<Void, Never>?
+    private var signedOut: Bool { report?.catalogs[.antigravity]?.auth?.status == "unauthenticated" }
     var onQuotaUpdate: (() -> Void)?
 
     func quotaSnapshot(for provider: Provider) -> QuotaSnapshot? {
-        if let native = report?.quota(for: provider) { return native }
-        return provider == .antigravity && !quotaError ? antigravityQuota : nil
+        let native = report?.quota(for: provider)
+        guard provider == .antigravity else { return native }
+        return signedOut ? nil : .latest(native: native, live: antigravityQuota)
+    }
+
+    var showCredits: Bool { hasChatGPTWorkspace || credits != nil || checkingCredits }
+    var showAPIGrant: Bool { billingConfigured || grant != nil || billStatus != nil || checkingBill }
+
+    func refreshCredits(force: Bool = false) {
+        guard !checkingCredits else { return }
+        let workspace = CodexCredits.workspace(FileManager.default.homeDirectoryForCurrentUser)
+        hasChatGPTWorkspace = workspace != nil
+        if credits?.workspace != workspace {
+            credits = nil
+            lastCheck = .distantPast
+        }
+        guard workspace != nil else { return }
+        guard force || Date().timeIntervalSince(lastCheck) >= 295 else { return }
+        checkingCredits = true
+        lastCheck = Date()
+        Task {
+            let value = await Task.detached(priority: .utility) { CodexCredits.read() }.value
+            if let value { credits = value }
+            creditsStale = value == nil
+            checkingCredits = false
+            onQuotaUpdate?()
+        }
+    }
+
+    var pointsLabel: String {
+        guard let credits else { return checkingCredits ? "读取中…" : "暂不可用" }
+        return credits.amount + (creditsStale ? "（上次）" : "")
+    }
+
+    func refreshBill(force: Bool = false) {
+        billingConfigured = OpenAIBilling.isConfigured()
+        if !billingConfigured {
+            grant = Grant.load()
+            if !force { billStatus = nil }
+        }
+        guard !checkingBill else { return }
+        let now = Date()
+        if !force {
+            guard billingConfigured,
+                  now.timeIntervalSince(lastBillAttempt) >= 595,
+                  now.timeIntervalSince(grant?.checkedAt ?? .distantPast) >= 595,
+                  !NSRunningApplication.runningApplications(withBundleIdentifier: "com.citrolabs.ego.lite").isEmpty
+            else { return }
+        }
+        checkingBill = true
+        lastBillAttempt = now
+        Task {
+            do {
+                grant = try await Task.detached(priority: .utility) { try OpenAIBilling.read() }.value
+                billStatus = nil
+            } catch {
+                billStatus = error.localizedDescription
+            }
+            checkingBill = false
+            onQuotaUpdate?()
+        }
     }
 
     func refresh() {
+        refreshCredits()
+        refreshBill()
         guard !refreshing else { return }
         refreshing = true
         Task {
@@ -25,12 +119,15 @@ final class UsageState: ObservableObject {
                 let updatedReport = try await Task.detached(priority: .utility) { try Report.read() }.value
                 report = updatedReport
                 error = nil
-                if updatedReport.quota(for: .antigravity) == nil {
-                    refreshAntigravityQuota()
-                } else {
+                if signedOut {
                     antigravityQuota = nil
                     quotaError = false
+                    lastQuotaAttempt = .distantPast
                 }
+                let now = Date()
+                let snapshot = quotaSnapshot(for: .antigravity)
+                scheduleReset(snapshot, now: now)
+                if snapshot?.needsProbe(at: now) ?? true { refreshAntigravityQuota() }
                 onQuotaUpdate?()
             } catch {
                 self.error = error.localizedDescription
@@ -39,18 +136,30 @@ final class UsageState: ObservableObject {
         }
     }
 
-    private func refreshAntigravityQuota() {
-        guard !refreshingQuota else { return }
+    private func scheduleReset(_ snapshot: QuotaSnapshot?, now: Date) {
+        resetTask?.cancel()
+        guard let reset = snapshot?.imminentReset(at: now) else { return }
+        resetTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, reset.timeIntervalSinceNow + 1.5))) }
+            catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.onQuotaUpdate?()
+            self.refreshAntigravityQuota()
+        }
+    }
+
+    func refreshAntigravityQuota(force: Bool = false) {
+        let now = Date()
+        guard !refreshingQuota, !signedOut, force || now.timeIntervalSince(lastQuotaAttempt) >= 25 else { return }
+        lastQuotaAttempt = now
         refreshingQuota = true
         Task {
-            do {
-                antigravityQuota = try await AntigravityQuota.read()
-                quotaError = false
-            } catch {
-                antigravityQuota = nil
-                quotaError = true
-            }
+            let value = try? await AntigravityQuota.read()
             refreshingQuota = false
+            guard !signedOut else { return }
+            if let value { antigravityQuota = value }
+            quotaError = value == nil
+            scheduleReset(quotaSnapshot(for: .antigravity), now: Date())
             onQuotaUpdate?()
         }
     }
@@ -68,7 +177,7 @@ struct UsagePanel: View {
             Divider()
             if let report = state.report {
                 VStack(alignment: .leading, spacing: 8) {
-                    card("订阅额度", icon: "gauge.with.dots.needle.33percent") {
+                    card("订阅与余额", icon: "gauge.with.dots.needle.33percent") {
                         TimelineView(.everyMinute) { clock in
                             VStack(alignment: .leading, spacing: 6) {
                                 ForEach(Provider.allCases) { provider in
@@ -133,7 +242,12 @@ struct UsagePanel: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            Button(action: state.refresh) { Image(systemName: "arrow.clockwise") }
+            Button {
+                state.refreshCredits(force: true)
+                if state.showAPIGrant { state.refreshBill(force: true) }
+                state.refreshAntigravityQuota(force: true)
+                state.refresh()
+            } label: { Image(systemName: "arrow.clockwise") }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("刷新用量")
                 .help("刷新用量与额度")
@@ -231,6 +345,47 @@ struct UsagePanel: View {
                         .frame(width: 100, alignment: .trailing)
                     }
                     .font(.caption.monospacedDigit())
+                }
+            }
+            if provider == .codex {
+                if state.showCredits {
+                    HStack(spacing: 6) {
+                        Text("ChatGPT 积分").frame(width: 124, alignment: .leading)
+                        Text(state.pointsLabel).fontWeight(.semibold).foregroundStyle(provider.accent)
+                        Spacer(minLength: 0)
+                        if let date = state.credits?.timestamp {
+                            Text((state.creditsStale ? "上次 " : "同步 ") + date.formatted(date: .omitted, time: .shortened))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .help("Codex 账户返回的个人积分余额，与周额度和 API 赠额分开。")
+                }
+                if state.showAPIGrant {
+                    HStack(spacing: 6) {
+                        Text("API 赠额余额").frame(width: 124, alignment: .leading)
+                        if let grant = state.grant, grant.expiresAt > now {
+                            Text(grant.dollars).fontWeight(.semibold).foregroundStyle(provider.accent)
+                            Text(grant.expiryLabel).foregroundStyle(.secondary)
+                                .help("API 赠额余额 " + grant.dollars + " · " + grant.expiryLabel)
+                        } else {
+                            Text(state.grant == nil ? "尚未读取" : "已到期，待同步").foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                        Button(state.checkingBill ? "读取中…" : "同步账单") { state.refreshBill(force: true) }
+                            .buttonStyle(.borderless).disabled(state.checkingBill)
+                    }
+                    .font(.caption.monospacedDigit())
+                    HStack(spacing: 6) {
+                        Text("OpenAI 上次读数").frame(width: 124, alignment: .leading)
+                        Text(state.grant?.checked ?? "—")
+                        Spacer(minLength: 0)
+                        if let status = state.billStatus {
+                            Text(status).foregroundStyle(.orange)
+                        }
+                    }
+                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    .help("通过 ego lite 只读官方额度发放记录。入账可能延迟，读取失败时保留上次读数。")
                 }
             }
         }
@@ -433,8 +588,15 @@ final class MenuBarApp: NSObject, NSApplicationDelegate {
         let topInset = screen.map { $0.frame.maxY - $0.visibleFrame.maxY } ?? 0
         let menuBarHeight = max(topInset, NSStatusBar.system.thickness)
         button.image = icon.image(menuBarHeight: menuBarHeight)
-        button.toolTip = icon.tooltip
-        button.setAccessibilityValue(icon.tooltip)
+        var help = icon.tooltip
+        if state.showCredits {
+            help += "\nChatGPT 积分  " + state.pointsLabel
+        }
+        if let grant = state.grant, grant.expiresAt > now {
+            help += "\nAPI 赠额余额  " + grant.dollars + " · " + grant.expiryLabel + "（上次读取 " + grant.checked + "）"
+        }
+        button.toolTip = help
+        button.setAccessibilityValue(help)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

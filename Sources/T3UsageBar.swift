@@ -126,6 +126,8 @@ struct ProviderCache: Decodable {
     }
 
     struct Auth: Decodable {
+        let status: String?
+        let type: String?
         let label: String?
     }
 
@@ -313,6 +315,39 @@ func parsedDate(_ text: String?) -> Date? {
 struct T3UsageBar {
     @MainActor
     static func main() {
+        if CommandLine.arguments.dropFirst().first == "--sync-antigravity" {
+            Task.detached {
+                guard let snapshot = try? await AntigravityQuota.read() else {
+                    print("Antigravity unavailable")
+                    exit(1)
+                }
+                print("Antigravity", snapshot.checkedAt ?? "—", snapshot.plan ?? "")
+                let now = Date()
+                for window in snapshot.windows {
+                    let remaining = window.remaining(at: now).map { String(format: "%.2f%%", $0 * 100) } ?? "—"
+                    print("\(window.id) remaining=\(remaining) reset=\(window.resetsAt ?? "—")")
+                }
+                exit(0)
+            }
+            dispatchMain()
+        }
+        if CommandLine.arguments.dropFirst().first == "--sync-billing" {
+            do {
+                let grant = try OpenAIBilling.read()
+                print("OpenAI Credit grants", grant.dollars, grant.checked, "expiry", grant.expiry)
+            } catch {
+                print(error.localizedDescription)
+                exit(1)
+            }
+            return
+        }
+        if CommandLine.arguments.dropFirst().first == "--balances" {
+            print("Codex credits", CodexCredits.read()?.amount ?? "unavailable")
+            if let grant = Grant.load() {
+                print("OpenAI latest bill", grant.dollars, grant.checked, "expiry", grant.expiry)
+            } else { print("Codex API unavailable") }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--snapshot" {
             do {
                 let report = try Report.read()
