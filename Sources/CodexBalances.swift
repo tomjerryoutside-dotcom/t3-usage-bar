@@ -10,13 +10,66 @@ private func object(_ file: URL) -> Object? {
 struct CodexCredits {
     let amount: String
     let timestamp: Date
-    let workspace: String
+
+    init?(_ credits: [String: Any], at now: Date) {
+        timestamp = now
+        if credits["unlimited"] as? Bool == true {
+            amount = "不限量"
+        } else if let text = credits["balance"] as? String, let value = Double(text), value.isFinite {
+            amount = value.formatted(.number.precision(.fractionLength(2))) + " 点"
+        } else if credits["hasCredits"] as? Bool == false {
+            amount = "0 点"
+        } else { return nil }
+    }
+}
+
+struct CodexUsage {
+    let credits: CodexCredits?
+    let quota: QuotaSnapshot?
 
     static func workspace(_ home: URL) -> String? {
         let auth = object(home.appendingPathComponent(".t3/caches/codex.json"))?["auth"] as? Object
-        guard auth?["type"] as? String == "chatgpt", auth?["status"] as? String == "authenticated"
+        guard auth?["type"] as? String == "chatgpt", auth?["status"] as? String == "authenticated",
+              let id = auth?["workspaceId"] as? String, !id.isEmpty
         else { return nil }
-        return auth?["workspaceId"] as? String
+        return id
+    }
+
+    // The weekly window may occupy either slot. A five-hour limit is never a weekly reading.
+    static func parse(_ result: [String: Any], workspace: String, now: Date) -> Self? {
+        guard !workspace.isEmpty, result["accountId"] as? String == workspace else { return nil }
+        let byID = result["rateLimitsByLimitId"] as? Object
+        let primary = result["rateLimits"] as? Object
+        guard let limits = byID?["codex"] as? Object ?? primary,
+              (limits["limitId"] as? String ?? "codex") == "codex" else { return nil }
+        let balance = limits["credits"] as? Object ?? primary?["credits"] as? Object
+        let credits = balance.flatMap { CodexCredits($0, at: now) }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for id in ["primary", "secondary"] {
+            guard let window = limits[id] as? Object, window["windowDurationMins"] as? Int == 10080,
+                  let used = window["usedPercent"] as? NSNumber, CFGetTypeID(used) != CFBooleanGetTypeID(),
+                  (0...100).contains(used.doubleValue) else { continue }
+            var reset: String?
+            if let raw = window["resetsAt"], !(raw is NSNull) {
+                guard let seconds = raw as? Int, (1...253402300799).contains(seconds),
+                      CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID() else { continue }
+                reset = formatter.string(from: Date(timeIntervalSince1970: Double(seconds)))
+            }
+            let weekly = Quota(id: id, kind: "weekly", label: "Weekly", usedPercent: used.doubleValue,
+                               resetsAt: reset, approximateReset: nil)
+            let quota = QuotaSnapshot(checkedAt: formatter.string(from: now), windows: [weekly], source: "Codex 直读")
+            return Self(credits: credits, quota: quota)
+        }
+        return credits.map { Self(credits: $0, quota: nil) }
+    }
+
+    // Never let a pre-reset read postpone the first post-reset query by five minutes.
+    static func nextRefresh(after attempt: Date, reset: Date?) -> Date {
+        let regular = attempt + 300
+        guard let reset else { return regular }
+        let due = reset + 1.5
+        return due > attempt ? min(regular, due) : attempt + 60
     }
 
     static func executable(_ home: URL) -> URL? {
@@ -38,8 +91,8 @@ struct CodexCredits {
     }
 
     // Use the signed-in CLI's read-only account RPC. Do not start a model turn or open auth.json.
-    static func read(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
-        guard let workspace = workspace(home), let binary = executable(home) else { return nil }
+    static func read(workspace: String, home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self? {
+        guard let binary = executable(home) else { return nil }
         let cli = Process(), input = Pipe(), output = Pipe()
         cli.executableURL = binary
         cli.arguments = ["app-server", "--stdio"]
@@ -74,19 +127,8 @@ struct CodexCredits {
                 buffer.removeSubrange(...newline)
                 guard let response = try? JSONSerialization.jsonObject(with: line) as? Object,
                       response["id"] as? Int == 1 else { continue }
-                guard let result = response["result"] as? Object,
-                      result["accountId"] as? String == workspace,
-                      let limit = result["rateLimits"] as? Object,
-                      let credits = limit["credits"] as? Object else { return nil }
-                let amount: String
-                if credits["unlimited"] as? Bool == true {
-                    amount = "不限量"
-                } else if let text = credits["balance"] as? String, let value = Double(text), value.isFinite {
-                    amount = value.formatted(.number.precision(.fractionLength(2))) + " 点"
-                } else if credits["hasCredits"] as? Bool == false {
-                    amount = "0 点"
-                } else { return nil }
-                return Self(amount: amount, timestamp: Date(), workspace: workspace)
+                guard let result = response["result"] as? Object else { return nil }
+                return parse(result, workspace: workspace, now: Date())
             }
         }
         return nil

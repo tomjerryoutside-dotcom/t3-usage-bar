@@ -2,7 +2,7 @@
 
 在 Mac 菜单栏实时查看 Codex 与 Antigravity（反重力）还剩多少额度、多久重置，以及 ChatGPT 个人积分和 OpenAI 每月 API 赠额真实余额。点开五柱图标，还能按时段查看两个提供方的 Token 用量、缓存命中率和实际用过的模型。
 
-**[下载 v1.10.2 通用安装包](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.2/T3-Usage-Bar-v1.10.2-macOS-universal.zip)**　·　[所有版本](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases)　·　[更新日志](CHANGELOG.md)　·　[架构与安全说明](docs/ARCHITECTURE.md)　·　[MIT 许可证](LICENSE)
+**[下载 v1.10.3 通用安装包](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.3/T3-Usage-Bar-v1.10.3-macOS-universal.zip)**　·　[所有版本](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases)　·　[更新日志](CHANGELOG.md)　·　[架构与安全说明](docs/ARCHITECTURE.md)　·　[MIT 许可证](LICENSE)
 
 ## 安装和升级
 
@@ -17,10 +17,10 @@
 
 发布包使用临时签名，尚未经过 Apple 公证。若 macOS 提示无法验证开发者，请先核对来源与校验值，再参照 [Apple 的首次打开说明](https://support.apple.com/zh-cn/102445)操作。
 
-下载 [SHA-256 校验文件](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.2/T3-Usage-Bar-v1.10.2-macOS-universal.zip.sha256)，和 ZIP 放在同一目录。在终端进入该目录后运行下面的命令，结果为 `OK` 表示文件与发布包一致。
+下载 [SHA-256 校验文件](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.3/T3-Usage-Bar-v1.10.3-macOS-universal.zip.sha256)，和 ZIP 放在同一目录。在终端进入该目录后运行下面的命令，结果为 `OK` 表示文件与发布包一致。
 
 ```bash
-shasum -a 256 -c T3-Usage-Bar-v1.10.2-macOS-universal.zip.sha256
+shasum -a 256 -c T3-Usage-Bar-v1.10.3-macOS-universal.zip.sha256
 ```
 
 </details>
@@ -31,7 +31,7 @@ shasum -a 256 -c T3-Usage-Bar-v1.10.2-macOS-universal.zip.sha256
 | :---: | :---: |
 | [![今日面板，显示 Codex 周额度、ChatGPT 积分、API 赠额状态、Antigravity 实时额度与按小时用量](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.2/today.png)](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.2/today.png) | [![近 30 天面板，按天显示用量并按提供方列出实际用过的模型](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.2/month.png)](https://github.com/tomjerryoutside-dotcom/t3-usage-bar/releases/download/v1.10.2/month.png) |
 
-点击图片可查看原图。两张图使用同一台 Mac 的本机记录，时段不同，模型列表也会变化。
+点击可查看 v1.10.2 的界面原图。从 v1.10.3 起，Codex 一栏还会显示额度来源和精确到秒的读取时间。
 
 ## 怎么读面板
 
@@ -48,8 +48,8 @@ shasum -a 256 -c T3-Usage-Bar-v1.10.2-macOS-universal.zip.sha256
 **订阅与余额**展示两部分核心信息：
 
 - **GPT · Codex**：
-  - **周额度**：展示订阅剩余比例与分钟级重置倒计时。
-  - **ChatGPT 积分**：当本机 Codex 使用 ChatGPT 账号登录时，通过官方 Codex CLI 只读接口（`account/rateLimits/read`）自动同步个人积分余额，不消耗任何模型额度。
+  - **周额度**显示订阅剩余比例和重置倒计时。点击右上角刷新按钮即可用已登录的 Codex CLI 查询。面板会在同一账号的直读结果和 T3 缓存中选取较新的读数。
+  - **ChatGPT 积分**和周额度通过同一次只读查询（`account/rateLimits/read`）同步，无需发起模型请求。
   - **API 赠额余额（可选）**：启用账单同步后，只读读取 OpenAI 官方「额度发放记录（Credit grants）」页的真实剩余美元数与到期日（绝不估算）；本期赠额在到期前耗尽时明确标注 `已用完 · MM/DD 到期`，换月新赠额到账后自动优先切换至新赠额。
 - **Google · Antigravity**：
   - 同时整合 T3 原生缓存与本机 Antigravity CLI（`agy usage --json`）只读实时探测，自动按 `checkedAt` 选择更新的一份数据。
@@ -90,13 +90,17 @@ python3 scripts/setup-openai-billing.py --disable --clear-cache
 | 项目 | 说明 |
 | --- | --- |
 | 系统和芯片 | macOS 13 及以上，通用安装包原生支持 Apple 芯片（`arm64`）与 Intel（`x86_64`） |
-| 验证环境 | Apple 芯片 Mac，macOS 26.6.2，T3 Code 0.1.16；Intel 切片通过 Rosetta 验证读取 |
+| 验证环境 | Apple 芯片 Mac，macOS 26.6.2，T3 Code 0.1.17。通用包已通过双架构签名校验 |
 | Token 用量与缓存 | 打开面板时刷新，后台每 60 秒只读查询一次 `~/.t3/userdata/statev2.sqlite` |
-| ChatGPT 积分 | 每 5 分钟及点击刷新按钮时，通过 Codex CLI 只读 RPC 同步 |
+| Codex 周额度与 ChatGPT 积分 | 启动时、每 5 分钟、手动刷新时及周额度重置约 1.5 秒后查询。若仍收到过期窗口，约 1 分钟后重试 |
 | Antigravity 额度 | 优先取 T3 缓存与 `agy usage --json` 中更新的一份；窗口到点后约 1.5 秒、缓存超 5 分钟或手动刷新时主动只读探测 |
 | OpenAI API 赠额 | 可选启用；`ego lite` 运行时每 10 分钟自动只读同步官方额度发放记录，支持手动「同步账单」 |
 
 ## 常见问题
+
+**周额度百分比没变，怎么确认是否刷新成功？**
+
+查看 GPT · Codex 右侧的时间。「Codex 直读」表示本次从 Codex CLI 取得了周额度。「T3 缓存」表示当前显示的是 T3 的读数。如果直读失败且仍保留上次的直读结果，面板会显示「上次直读」和原时间。窗口到期后，旧百分比会变为「待刷新」。
 
 **为什么今天的数字和 T3 的「过去 24 小时」不一样？**
 
@@ -138,7 +142,7 @@ T3 Code 自身的后台额度探测存在 5 分钟冷却（锁屏时还会暂停
 ./scripts/build.sh
 ```
 
-构建脚本会在 `dist` 目录生成 `T3 Usage Bar.app`、通用 ZIP 与 `.sha256` 校验文件（若已有同名产物，可传入新目录如 `./scripts/build.sh dist/v1.10.2`）。
+构建脚本会在 `dist` 目录生成 `T3 Usage Bar.app`、通用 ZIP 与 `.sha256` 校验文件（若已有同名产物，可传入新目录如 `./scripts/build.sh dist/v1.10.3`）。
 
 运行自动化单元测试（Node.js 账单匹配/页面状态测试 + Swift 额度解析/合并/重置边界测试）：
 

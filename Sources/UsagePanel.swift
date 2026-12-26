@@ -10,6 +10,16 @@ extension QuotaSnapshot {
                     plan: live.plan ?? native.plan)
     }
 
+    static func codex(native: Self?, live: Self?) -> Self? {
+        guard let live, let checked = parsedDate(live.checkedAt),
+              checked > (parsedDate(native?.checkedAt) ?? .distantPast) else { return native }
+        // The direct read covers the weekly limit only. Keep any other T3 windows.
+        let other = native?.windows.filter { window in
+            window.kind != "weekly" && !live.windows.contains { $0.id == window.id }
+        } ?? []
+        return Self(checkedAt: live.checkedAt, windows: live.windows + other, source: live.source)
+    }
+
     func needsProbe(at now: Date) -> Bool {
         guard let checked = parsedDate(checkedAt), now.timeIntervalSince(checked) < 295 else { return true }
         return windows.contains { parsedDate($0.resetsAt).map { $0 <= now } ?? false }
@@ -31,52 +41,99 @@ final class UsageState: ObservableObject {
     @Published private(set) var quotaError = false
     @Published private(set) var credits: CodexCredits?
     @Published private(set) var creditsStale = false
-    @Published private(set) var hasChatGPTWorkspace = CodexCredits.workspace(FileManager.default.homeDirectoryForCurrentUser) != nil
+    @Published private(set) var codexQuota: QuotaSnapshot?
+    @Published private(set) var codexQuotaStale = false
+    @Published private var codexWorkspace: String?
     @Published private(set) var grant = Grant.load()
     @Published private(set) var billingConfigured = OpenAIBilling.isConfigured()
     @Published private(set) var checkingBill = false
     @Published private(set) var billStatus: String?
     private var lastBillAttempt = Date.distantPast
-    @Published private(set) var checkingCredits = false
-    private var lastCheck = Date.distantPast
+    @Published private(set) var checkingCodex = false
+    private let codexHome: URL
+    private var lastCodexAttempt = Date.distantPast
+    private var codexRefreshTask: Task<Void, Never>?
     private var refreshingQuota = false
     private var lastQuotaAttempt = Date.distantPast
     private var resetTask: Task<Void, Never>?
     private var signedOut: Bool { report?.catalogs[.antigravity]?.auth?.status == "unauthenticated" }
     var onQuotaUpdate: (() -> Void)?
 
-    func quotaSnapshot(for provider: Provider) -> QuotaSnapshot? {
-        let native = report?.quota(for: provider)
-        guard provider == .antigravity else { return native }
-        return signedOut ? nil : .latest(native: native, live: antigravityQuota)
+    init(codexHome: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.codexHome = codexHome
     }
 
-    var showCredits: Bool { hasChatGPTWorkspace || credits != nil || checkingCredits }
+    func quotaSnapshot(for provider: Provider) -> QuotaSnapshot? {
+        let native = report?.quota(for: provider)
+        switch provider {
+        case .codex:
+            let auth = report?.catalogs[.codex]?.auth
+            let sameAccount = auth?.workspaceId == codexWorkspace && auth?.status != "unauthenticated"
+            return .codex(native: sameAccount ? native : nil, live: codexQuota)
+        case .antigravity:
+            return signedOut ? nil : .latest(native: native, live: antigravityQuota)
+        }
+    }
+
+    var showCredits: Bool { codexWorkspace != nil }
     var showAPIGrant: Bool { billingConfigured || grant != nil || billStatus != nil || checkingBill }
 
-    func refreshCredits(force: Bool = false) {
-        guard !checkingCredits else { return }
-        let workspace = CodexCredits.workspace(FileManager.default.homeDirectoryForCurrentUser)
-        hasChatGPTWorkspace = workspace != nil
-        if credits?.workspace != workspace {
-            credits = nil
-            lastCheck = .distantPast
+    private var nextCodexRefresh: Date {
+        let weekly = quotaSnapshot(for: .codex)?.windows.first { $0.kind == "weekly" }
+        return CodexUsage.nextRefresh(after: lastCodexAttempt, reset: parsedDate(weekly?.resetsAt))
+    }
+
+    private func scheduleCodexRefresh() {
+        codexRefreshTask?.cancel()
+        guard codexWorkspace != nil, !checkingCodex else { return }
+        let delay = max(0, nextCodexRefresh.timeIntervalSinceNow)
+        codexRefreshTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(delay)) }
+            catch { return }
+            guard !Task.isCancelled else { return }
+            self?.refreshCodex()
         }
-        guard workspace != nil else { return }
-        guard force || Date().timeIntervalSince(lastCheck) >= 295 else { return }
-        checkingCredits = true
-        lastCheck = Date()
+    }
+
+    func refreshCodex(force: Bool = false) {
+        let workspace = CodexUsage.workspace(codexHome)
+        if codexWorkspace != workspace {
+            codexRefreshTask?.cancel()
+            codexWorkspace = workspace
+            codexQuota = nil
+            codexQuotaStale = false
+            credits = nil
+            creditsStale = false
+            lastCodexAttempt = .distantPast
+            onQuotaUpdate?()
+        }
+        guard let workspace, !checkingCodex else { return }
+        let now = Date()
+        guard force || now >= nextCodexRefresh else { return }
+        codexRefreshTask?.cancel()
+        checkingCodex = true
+        lastCodexAttempt = now
+        let home = codexHome
         Task {
-            let value = await Task.detached(priority: .utility) { CodexCredits.read() }.value
-            if let value { credits = value }
-            creditsStale = value == nil
-            checkingCredits = false
+            let value = await Task.detached(priority: .utility) {
+                CodexUsage.read(workspace: workspace, home: home)
+            }.value
+            checkingCodex = false
+            guard workspace == codexWorkspace, workspace == CodexUsage.workspace(home) else {
+                refreshCodex()
+                return
+            }
+            if let quota = value?.quota { codexQuota = quota }
+            if let balance = value?.credits { credits = balance }
+            codexQuotaStale = value?.quota == nil
+            creditsStale = value?.credits == nil
+            scheduleCodexRefresh()
             onQuotaUpdate?()
         }
     }
 
     var pointsLabel: String {
-        guard let credits else { return checkingCredits ? "读取中…" : "暂不可用" }
+        guard let credits else { return checkingCodex ? "读取中…" : "暂不可用" }
         return credits.amount + (creditsStale ? "（上次）" : "")
     }
 
@@ -110,7 +167,7 @@ final class UsageState: ObservableObject {
     }
 
     func refresh() {
-        refreshCredits()
+        refreshCodex()
         refreshBill()
         guard !refreshing else { return }
         refreshing = true
@@ -118,6 +175,7 @@ final class UsageState: ObservableObject {
             do {
                 let updatedReport = try await Task.detached(priority: .utility) { try Report.read() }.value
                 report = updatedReport
+                scheduleCodexRefresh()
                 error = nil
                 if signedOut {
                     antigravityQuota = nil
@@ -243,7 +301,7 @@ struct UsagePanel: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             Button {
-                state.refreshCredits(force: true)
+                state.refreshCodex(force: true)
                 if state.showAPIGrant { state.refreshBill(force: true) }
                 state.refreshAntigravityQuota(force: true)
                 state.refresh()
@@ -279,9 +337,16 @@ struct UsagePanel: View {
 
     private func quota(_ provider: Provider, report: Report, now: Date) -> some View {
         let snapshot = state.quotaSnapshot(for: provider)
-        let failed = provider == .antigravity && state.quotaError && snapshot == nil
+        let failed = provider == .codex ? state.codexQuotaStale : state.quotaError
         let windows = snapshot?.windows ?? []
-        let source = snapshot?.source ?? (windows.isEmpty ? nil : "自动同步")
+        let source: String?
+        if provider == .codex && !windows.isEmpty {
+            if state.checkingCodex { source = "读取中…" }
+            else if snapshot?.source == nil { source = "T3 缓存" }
+            else { source = failed ? "上次直读" : snapshot?.source }
+        } else {
+            source = snapshot?.source ?? (windows.isEmpty ? nil : "自动同步")
+        }
         let plan = provider == .codex ? report.catalogs[provider]?.chatGPTPlan : snapshot?.plan
         return VStack(alignment: .leading, spacing: 4) {
             HStack {
@@ -293,8 +358,9 @@ struct UsagePanel: View {
                 }
                 Spacer()
                 if let source {
-                    let stamp = parsedDate(snapshot?.checkedAt).map {
-                        " · " + $0.formatted(.dateTime.month().day().hour().minute())
+                    let stamp = parsedDate(snapshot?.checkedAt).map { date in
+                        let format = Date.FormatStyle.dateTime.month().day().hour().minute()
+                        return " · " + date.formatted(provider == .codex ? format.second() : format)
                     } ?? ""
                     Text(source + stamp)
                         .font(.caption2).foregroundStyle(.secondary)
@@ -571,7 +637,10 @@ final class MenuBarApp: NSObject, NSApplicationDelegate {
         guard let button = item?.button else { return }
         let now = Date()
         let bars = Provider.allCases.flatMap { provider -> [QuotaIcon.Bar] in
-            let windows = state.quotaSnapshot(for: provider)?.windows ?? []
+            var windows = state.quotaSnapshot(for: provider)?.windows ?? []
+            if provider == .codex, let weekly = windows.first(where: { $0.kind == "weekly" }) {
+                windows = [weekly]
+            }
             if windows.isEmpty {
                 let titles = provider == .codex
                     ? ["GPT · 周额度"]

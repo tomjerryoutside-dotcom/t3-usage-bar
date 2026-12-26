@@ -15,11 +15,11 @@ T3 Usage Bar/
 │   ├── T3UsageBar.swift           # @main 入口、CLI 诊断参数、SQLite 只读聚合与基础数据模型
 │   ├── UsagePanel.swift           # UsageState 状态机、到期定时器、SwiftUI 面板与 NSPanel 宿主
 │   ├── QuotaIcon.swift            # 菜单栏五柱矢量模板图标渲染与无障碍提示
-│   ├── CodexBalances.swift        # ChatGPT 积分只读 RPC 与 OpenAI 官方账单进程锁/缓存管理
+│   ├── CodexBalances.swift        # Codex 周额度和积分只读 RPC 与 OpenAI 官方账单进程锁/缓存管理
 │   └── AntigravityQuota.swift     # Antigravity 实时额度探测（agy CLI 临时沙盒 + 本地 HTTP 兼容）
 ├── Tests/
 │   ├── ReadOpenAIBill.test.mjs    # OpenAI 赠额分层匹配、骨架屏等待与用户空间保护单元测试
-│   └── QuotaTests.swift           # Antigravity JSON 解析、排序、快照合并与重置边界单元测试
+│   └── QuotaTests.swift           # Codex 与 Antigravity 额度解析、快照合并和重置测试
 ├── scripts/
 │   ├── build.sh                   # macOS arm64 + x86_64 通用应用构建、签名与 SHA-256 打包脚本
 │   ├── setup-openai-billing.py    # OpenAI API 赠额项目 SHA-256 摘要配置与停用工具
@@ -48,7 +48,7 @@ flowchart LR
     DB -->|"每 60 秒 / 打开面板"| Report["Report.read()"]
     CacheCodex --> Report
     CacheAG --> Report
-    CodexCLI -->|"每 5 分钟 / 手动刷新"| State["UsageState (@MainActor)"]
+    CodexCLI -->|"周额度和积分 · 启动 / 每 5 分钟 / 重置后约 1.5 秒 / 手动刷新"| State["UsageState (@MainActor)"]
     AgyCLI -->|"窗口过重置点 / 缓存超 5 分钟 /\n重置后 +1.5s 准点定时 / 手动刷新"| State
     EgoBill -->|"ego 运行时每 10 分钟 /\n点击「同步账单」"| State
     Report --> State
@@ -61,8 +61,8 @@ flowchart LR
 | 数据项 | 数据源 | 触发条件与频率 | 失败回退策略 |
 | --- | --- | --- | --- |
 | Token 用量、缓存命中率、模型明细 | `~/.t3/userdata/statev2.sqlite` + `~/.t3/caches/*.json` | 启动时、打开面板时、每 60 秒定时、点击刷新按钮 | 面板底部展示橙色错误提示，不破坏已有窗口 |
-| Codex 周额度 | `~/.t3/caches/codex.json` (`usageLimits`) | 随 `Report.read()` 每 60 秒重读 | 过了 `resetsAt` 显示「待刷新 · 重置时间已到」 |
-| ChatGPT 个人积分 | Codex CLI `account/rateLimits/read` JSON-RPC | 启动时、每 295 秒、点击刷新按钮（10 秒超时） | 保留上次积分值并标记 `（上次）` |
+| Codex 周额度 | Codex CLI `account/rateLimits/read` 与 T3 的 `codex.json` 取较新读数 | 启动、每 300 秒、手动刷新和 `resetsAt + 1.5s`。仍过期时约 60 秒后重试 | 保留上次成功读取的时间。过期后显示「待刷新」 |
+| ChatGPT 个人积分 | 与周额度共用一次只读 RPC | 与周额度同时查询，10 秒超时 | 独立保留上次积分值并标记 `（上次）` |
 | Antigravity 四个额度窗口 | `~/.t3/caches/antigravity.json` 与 `agy usage --json` 取 `checkedAt` 较新者 | 缓存缺失、任一窗口 `resetsAt <= now`、缓存满 295 秒（25 秒防抖）、`resetsAt + 1.5s` 单次定时、点击刷新按钮（12 秒超时） | 保留已有的较新快照；仅在无任何快照且探测失败时显示「额度源暂不可用」 |
 | OpenAI API 赠额余额（可选） | `ego-browser` 打开官方 `credit-grants` 页只读提取表格 | 已配置 `openai-billing.json` 且 `ego lite` 运行时每 595 秒、或手动点「同步账单」（35 秒超时） | 绝不按 Token 估算；保留 `api-grant.json` 中带时间戳的上次真实读数并提示具体原因 |
 
@@ -87,7 +87,7 @@ OpenAI 的「额度发放记录」表在赠额提前耗尽时会将 `State` 从 
 
 1. **零模型计费调用**：所有数据均来自本地只读 SQLite、只读 JSON 缓存、CLI 只读元数据子命令（`account/rateLimits/read`、`agy usage --json`）或只读账单页面，绝不发起任何消耗 Token 的推理请求。
 2. **零持久凭据拷贝**：
-   - `CodexCredits` 直接调用本机已登录的 Codex CLI，不打开或解析 `~/.codex/auth.json`。
+   - `CodexUsage` 调用本机已登录的 Codex CLI，核对响应的 `accountId` 与 T3 的 `workspaceId`，在 `primary` 和 `secondary` 中按 `windowDurationMins == 10080` 识别周额度。应用不打开或解析 `~/.codex/auth.json`。
    - `AntigravityQuota` 在系统临时目录创建权限为 `0700` 的随机目录，复制 `0600` 临时令牌文件并注入 `SSH_CONNECTION="127.0.0.1 0 127.0.0.1 0"` 与 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE="true"`（避免触发 macOS Keychain 授权弹窗），通过 `defer` 在子进程结束瞬间递归删除临时目录。
    - `OpenAIBilling` 不读取浏览器 Cookie、Storage 或 API Key；仅通过标准输入向 `ego-browser nodejs` 传入随应用签名的 `ReadOpenAIBill.js`，跨进程边界只返回 `{status, balance, expiry, spaceID}` 极简数字回执。
 3. **项目摘要校验与文件权限**：
@@ -104,8 +104,8 @@ OpenAI 的「额度发放记录」表在赠额提前耗尽时会将 `State` 从 
 3. **Swift 核心逻辑测试**：编译 `Sources/*.swift` 为可测试动态模块并运行 `Tests/QuotaTests.swift`
 4. **通用包构建与签名校验**：
    ```bash
-   ./scripts/build.sh dist/v1.10.2
-   codesign --verify --strict --all-architectures "dist/v1.10.2/T3 Usage Bar.app"
-   xcrun lipo -archs "dist/v1.10.2/T3 Usage Bar.app/Contents/MacOS/T3UsageBar"
-   (cd dist/v1.10.2 && shasum -a 256 -c T3-Usage-Bar-v1.10.2-macOS-universal.zip.sha256)
+   ./scripts/build.sh dist/v1.10.3
+   codesign --verify --strict --all-architectures "dist/v1.10.3/T3 Usage Bar.app"
+   xcrun lipo -archs "dist/v1.10.3/T3 Usage Bar.app/Contents/MacOS/T3UsageBar"
+   (cd dist/v1.10.3 && shasum -a 256 -c T3-Usage-Bar-v1.10.3-macOS-universal.zip.sha256)
    ```

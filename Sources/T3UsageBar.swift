@@ -129,6 +129,7 @@ struct ProviderCache: Decodable {
         let status: String?
         let type: String?
         let label: String?
+        let workspaceId: String?
     }
 
     let auth: Auth?
@@ -342,7 +343,9 @@ struct T3UsageBar {
             return
         }
         if CommandLine.arguments.dropFirst().first == "--balances" {
-            print("Codex credits", CodexCredits.read()?.amount ?? "unavailable")
+            let workspace = CodexUsage.workspace(FileManager.default.homeDirectoryForCurrentUser)
+            let usage = workspace.flatMap { CodexUsage.read(workspace: $0) }
+            print("Codex credits", usage?.credits?.amount ?? "unavailable")
             if let grant = Grant.load() {
                 print("OpenAI latest bill", grant.dollars, grant.checked, "expiry", grant.expiry)
             } else { print("Codex API unavailable") }
